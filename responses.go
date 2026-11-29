@@ -126,35 +126,60 @@ func (item *responseItem) contentText() string {
 	return strings.TrimSpace(item.Refusal)
 }
 
-func (item *responseItem) partText() string {
+// answerPartType reports whether a content part carries visible answer text.
+// Reasoning parts are deliberately excluded: some upstreams report a
+// reasoning item's content part through the same events as answer text, and
+// treating it as an answer moves thinking into the visible reply.
+func answerPartType(value string) bool {
+	switch value {
+	case "", "output_text", "text", "refusal":
+		return true
+	}
+	return false
+}
+
+func (item *responseItem) contentParts() []responseText {
 	if item == nil || len(item.Content) == 0 {
-		return ""
+		return nil
 	}
 	var text string
 	if err := json.Unmarshal(item.Content, &text); err == nil {
-		return strings.TrimSpace(text)
+		return []responseText{{Type: "output_text", Text: text}}
 	}
 	var parts []responseText
 	if err := json.Unmarshal(item.Content, &parts); err == nil {
-		chunks := make([]string, 0, len(parts))
-		for _, part := range parts {
-			switch {
-			case part.Text != "":
-				chunks = append(chunks, part.Text)
-			case part.Refusal != "":
-				chunks = append(chunks, part.Refusal)
-			}
-		}
-		return strings.TrimSpace(strings.Join(chunks, ""))
+		return parts
 	}
-	return ""
+	return nil
+}
+
+func joinContentParts(parts []responseText, answerOnly bool) string {
+	chunks := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if answerOnly && !answerPartType(part.Type) {
+			continue
+		}
+		switch {
+		case part.Text != "":
+			chunks = append(chunks, part.Text)
+		case part.Refusal != "":
+			chunks = append(chunks, part.Refusal)
+		}
+	}
+	return strings.TrimSpace(strings.Join(chunks, ""))
+}
+
+// partText returns every content part, including reasoning. It is used for
+// reasoning items and tool results.
+func (item *responseItem) partText() string {
+	return joinContentParts(item.contentParts(), false)
 }
 
 func (item *responseItem) messageText() string {
 	if item == nil {
 		return ""
 	}
-	if text := item.partText(); text != "" {
+	if text := joinContentParts(item.contentParts(), true); text != "" {
 		return text
 	}
 	return item.Refusal
@@ -540,6 +565,24 @@ func lastResponseMessageText(output []responseItem) string {
 		}
 	}
 	return ""
+}
+
+// roundHasAnswerText reports whether a round produced visible answer text.
+func roundHasAnswerText(output []responseItem) bool {
+	return lastResponseMessageText(output) != ""
+}
+
+// roundHasReasoning reports whether a round produced reasoning text. Such a
+// round can legitimately have no answer: a Tavily round ends in a function
+// call, and a truncated reasoning-only reply ends with nothing else.
+func roundHasReasoning(output []responseItem) bool {
+	for i := range output {
+		item := &output[i]
+		if item.Type == "reasoning" && item.reasoningText() != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // responseFunctionCalls lists the model-requested function calls in output

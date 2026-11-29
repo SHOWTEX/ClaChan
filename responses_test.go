@@ -89,3 +89,27 @@ func TestBuildResponseTranscriptNoTools(t *testing.T) {
 		t.Fatalf("last message = %q", got)
 	}
 }
+
+func TestResponseMessageTextSkipsReasoningParts(t *testing.T) {
+	item := responseItem{
+		ID: "msg1", Type: "message", Role: "assistant",
+		Content: json.RawMessage(`[
+			{"type":"reasoning_text","text":"hidden thinking"},
+			{"type":"output_text","text":"visible answer"}
+		]`),
+	}
+	if got := item.messageText(); got != "visible answer" {
+		t.Fatalf("messageText = %q", got)
+	}
+	if got := item.contentText(); !strings.Contains(got, "hidden thinking") || !strings.Contains(got, "visible answer") {
+		t.Fatalf("contentText = %q", got)
+	}
+
+	reasoning := responseItem{
+		ID: "rs1", Type: "reasoning",
+		Content: json.RawMessage(`[{"type":"reasoning_text","text":"think"}]`),
+	}
+	if got := reasoning.reasoningText(); got != "think" {
+		t.Fatalf("reasoningText = %q", got)
+	}
+}

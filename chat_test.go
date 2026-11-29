@@ -65,6 +65,26 @@ func postChat(t *testing.T, s *Server, profile *Profile, body string) *httptest.
 	return rec
 }
 
+// donePayload returns the JSON payload of the terminal done event.
+func donePayload(t *testing.T, body string) map[string]any {
+	t.Helper()
+	for _, frame := range strings.Split(body, "\n\n") {
+		if !strings.Contains(frame, "event: done") {
+			continue
+		}
+		for _, line := range strings.Split(frame, "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload); err == nil {
+				return payload
+			}
+		}
+	}
+	return nil
+}
+
 /* --------------------------------------------------------- responses mocks */
 
 func emitEvent(w http.ResponseWriter, payload any) {
@@ -550,6 +570,155 @@ func TestChatRunsTavilyFunctionRound(t *testing.T) {
 	}
 	if len(reply.Citations) != 1 || reply.Citations[0].Title != "Go release notes" {
 		t.Fatalf("citations = %+v", reply.Citations)
+	}
+}
+
+func TestChatTavilyReasoningPartDoesNotLeakIntoAnswer(t *testing.T) {
+	var requests int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		requests++
+		w.Header().Set("Content-Type", "text/event-stream")
+		if requests == 1 {
+			reasoning := map[string]any{
+				"id": "rs_1", "type": "reasoning", "status": "completed",
+				"content": []any{map[string]any{"type": "reasoning_text", "text": "SECRET-THINKING"}},
+			}
+			call := map[string]any{
+				"id": "fc_1", "type": "function_call", "call_id": "call_1",
+				"name": tavilySearchFunction, "arguments": `{"query":"latest Go release"}`,
+				"status": "completed",
+			}
+			emitEvent(w, map[string]any{"type": "response.output_item.added", "output_index": 0,
+				"item": map[string]any{"id": "rs_1", "type": "reasoning", "status": "in_progress", "summary": []any{}}})
+			emitEvent(w, map[string]any{"type": "response.reasoning_text.delta", "output_index": 0,
+				"item_id": "rs_1", "delta": "SECRET-THINKING"})
+			// Some upstreams report a reasoning content part through the same
+			// event as answer text. It must not become the visible reply.
+			emitEvent(w, map[string]any{"type": "response.content_part.done", "output_index": 0,
+				"part": map[string]any{"type": "reasoning_text", "text": "SECRET-THINKING"}})
+			emitEvent(w, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": reasoning})
+			emitEvent(w, map[string]any{"type": "response.output_item.done", "output_index": 1, "item": call})
+			emitEvent(w, completedEvent([]any{reasoning, call}))
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		emitTextResponse(w, "Tavily answer", []string{"Tavily answer"})
+	}))
+	defer upstream.Close()
+
+	tavily := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"query":"latest Go release","results":[
+			{"title":"Go release notes","url":"https://go.dev/doc/devel/release","content":"notes","score":0.9}]}`)
+	}))
+	defer tavily.Close()
+
+	env := newTestEnv(t, upstream)
+	env.s.cfg.TavilyBaseURL = tavily.URL
+	box, err := newSecretBox([]byte("clachan-test-secret-key-0123456789"))
+	if err != nil {
+		t.Fatalf("newSecretBox: %v", err)
+	}
+	env.s.secrets = box
+	sealed, err := box.seal("tvly-live-key")
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	ctx := context.Background()
+	if err := env.s.store.updateProfileTavilyKey(ctx, env.profile.ID, sealed); err != nil {
+		t.Fatalf("save Tavily key: %v", err)
+	}
+	conv, err := env.s.store.createConversation(ctx, env.profile.ID,
+		providerOpenRouter, "test/model", "", "", "", true, true, defaultToolCalls, "")
+	if err != nil {
+		t.Fatalf("createConversation: %v", err)
+	}
+
+	rec := postChat(t, env.s, env.profile, fmt.Sprintf(
+		`{"conversationId":%q,"content":"what is new","webProvider":"tavily","toolsEnabled":true}`, conv.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	done := donePayload(t, rec.Body.String())
+	if done == nil {
+		t.Fatalf("no done event: %s", rec.Body.String())
+	}
+	content, _ := done["content"].(string)
+	if content != "Tavily answer" {
+		t.Fatalf("done content = %q, want only the answer", content)
+	}
+	steps, _ := done["steps"].([]any)
+	if len(steps) != 1 {
+		t.Fatalf("steps = %#v", done["steps"])
+	}
+	step, _ := steps[0].(map[string]any)
+	if reasoning, _ := step["reasoning"].(string); !strings.Contains(reasoning, "SECRET-THINKING") {
+		t.Fatalf("step reasoning = %q", reasoning)
+	}
+
+	saved, err := env.s.store.getConversation(ctx, env.profile.ID, conv.ID)
+	if err != nil {
+		t.Fatalf("getConversation: %v", err)
+	}
+	reply := saved.Messages[len(saved.Messages)-1]
+	if reply.Content != "Tavily answer" {
+		t.Fatalf("saved content = %q", reply.Content)
+	}
+}
+
+func TestChatRoutesReasoningStreamedOnAnswerChannel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		reasoning := map[string]any{
+			"id": "rs_1", "type": "reasoning", "status": "completed",
+			"content": []any{map[string]any{"type": "reasoning_text", "text": "SECRET-STREAM"}},
+		}
+		message := messageItem("Real answer")
+		emitEvent(w, map[string]any{"type": "response.output_item.added", "output_index": 0,
+			"item": map[string]any{"id": "rs_1", "type": "reasoning", "status": "in_progress", "summary": []any{}}})
+		// Some upstreams stream reasoning on the answer channel, but keep the
+		// reasoning item id. Route it back to the reasoning block.
+		emitEvent(w, map[string]any{"type": "response.output_text.delta", "output_index": 0,
+			"item_id": "rs_1", "delta": "SECRET-STREAM"})
+		emitEvent(w, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": reasoning})
+		emitEvent(w, map[string]any{"type": "response.output_item.added", "output_index": 1,
+			"item": map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []any{}}})
+		emitEvent(w, map[string]any{"type": "response.output_text.delta", "output_index": 1,
+			"item_id": "msg_1", "delta": "Real answer"})
+		emitEvent(w, map[string]any{"type": "response.output_item.done", "output_index": 1, "item": message})
+		emitEvent(w, completedEvent([]any{reasoning, message}))
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	env := newTestEnv(t, upstream)
+	conv, err := env.s.store.createConversation(context.Background(), env.profile.ID,
+		providerOpenRouter, "test/model", "", "", "", true, true, defaultToolCalls, "")
+	if err != nil {
+		t.Fatalf("createConversation: %v", err)
+	}
+	rec := postChat(t, env.s, env.profile, fmt.Sprintf(
+		`{"conversationId":%q,"content":"think","toolsEnabled":true}`, conv.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	done := donePayload(t, rec.Body.String())
+	if done == nil {
+		t.Fatalf("no done event: %s", rec.Body.String())
+	}
+	if content, _ := done["content"].(string); content != "Real answer" {
+		t.Fatalf("done content = %q", content)
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "event: reasoning") || !strings.Contains(out, "SECRET-STREAM") {
+		t.Fatalf("reasoning missing from reasoning event:\n%s", out)
+	}
+	for _, frame := range strings.Split(out, "\n\n") {
+		if strings.Contains(frame, "SECRET-STREAM") && strings.Contains(frame, "event: delta") {
+			t.Fatalf("reasoning streamed as answer delta:\n%s", frame)
+		}
 	}
 }
 

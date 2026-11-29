@@ -216,6 +216,7 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 		itemStarted := make(map[int]time.Time)
 		reasoningByIndex := make(map[int]string)
 		reasoningStreamed := make(map[int]bool)
+		reasoningIDs := make(map[string]bool)
 		functionArgs := make(map[int]string)
 		var pendingReasoning []string
 		var doneText string
@@ -266,6 +267,9 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 					if event.Item != nil {
 						outputByIndex[event.OutputIndex] = *event.Item
 						itemStarted[event.OutputIndex] = time.Now()
+						if event.Item.Type == "reasoning" && event.Item.ID != "" {
+							reasoningIDs[event.Item.ID] = true
+						}
 					}
 
 				case "response.output_item.done":
@@ -273,6 +277,9 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 						continue
 					}
 					item := *event.Item
+					if item.Type == "reasoning" && item.ID != "" {
+						reasoningIDs[item.ID] = true
+					}
 					outputByIndex[event.OutputIndex] = item
 					start := itemStarted[event.OutputIndex]
 					if start.IsZero() {
@@ -332,15 +339,45 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 					if event.Delta == "" {
 						continue
 					}
+					// Some upstreams stream reasoning on the answer channel.
+					// The item id still identifies it as reasoning, so keep it
+					// in the collapsible block instead of the visible answer.
+					if reasoningIDs[event.ItemID] {
+						reasoningStreamed[event.OutputIndex] = true
+						reasoningByIndex[event.OutputIndex] += event.Delta
+						if !send("reasoning", reasoningEvent{
+							Text:        event.Delta,
+							ItemID:      event.ItemID,
+							OutputIndex: event.OutputIndex,
+						}) {
+							break read
+						}
+						continue
+					}
 					content.WriteString(event.Delta)
 					if !send("delta", deltaEvent{Text: event.Delta}) {
 						break read
 					}
 
 				case "response.output_text.done":
-					if event.Text != "" {
-						doneText = event.Text
+					if event.Text == "" {
+						continue
 					}
+					if reasoningIDs[event.ItemID] {
+						if !reasoningStreamed[event.OutputIndex] {
+							reasoningStreamed[event.OutputIndex] = true
+							reasoningByIndex[event.OutputIndex] = event.Text
+							if !send("reasoning", reasoningEvent{
+								Text:        event.Text,
+								ItemID:      event.ItemID,
+								OutputIndex: event.OutputIndex,
+							}) {
+								break read
+							}
+						}
+						continue
+					}
+					doneText = event.Text
 
 				case "response.refusal.done":
 					if event.Refusal != "" {
@@ -348,7 +385,10 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 					}
 
 				case "response.content_part.done":
-					if event.Part != nil {
+					// Only answer parts belong in the reply. Some upstreams
+					// report reasoning content parts through this event, and
+					// accepting them here moves thinking into the answer.
+					if event.Part != nil && answerPartType(event.Part.Type) {
 						switch {
 						case event.Part.Text != "":
 							doneText = event.Part.Text
@@ -447,6 +487,11 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 
 		streamed := content.String()[roundStart:]
 		final := lastResponseMessageText(outcome.output)
+		// A round that produced reasoning but no answer is a tool round or a
+		// truncated reasoning-only reply. Some upstreams echo its reasoning
+		// through content_part.done or output_text, so never fall back to
+		// terminal text unless the round also produced a visible answer.
+		answerRound := roundHasAnswerText(outcome.output) || !roundHasReasoning(outcome.output)
 		switch {
 		case final != "" && final != streamed &&
 			(strings.TrimSpace(streamed) == "" || strings.HasPrefix(final, streamed)):
@@ -458,10 +503,10 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 			outcome.text = final
 		case strings.TrimSpace(streamed) != "":
 			outcome.text = streamed
-		case strings.TrimSpace(doneText) != "":
+		case answerRound && strings.TrimSpace(doneText) != "":
 			content.WriteString(doneText)
 			outcome.text = doneText
-		case roundCompleted != nil && strings.TrimSpace(roundCompleted.OutputText) != "":
+		case answerRound && roundCompleted != nil && strings.TrimSpace(roundCompleted.OutputText) != "":
 			content.WriteString(roundCompleted.OutputText)
 			outcome.text = roundCompleted.OutputText
 		}
