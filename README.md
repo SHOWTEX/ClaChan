@@ -1,6 +1,6 @@
 # Clachan
 
-[![Version](https://img.shields.io/badge/version-1.1.6-blue)](https://github.com/SHOWTEX/ClaChan/releases)
+[![Version](https://img.shields.io/badge/version-1.1.7-blue)](https://github.com/SHOWTEX/ClaChan/releases)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 ![Platforms: Linux and Windows](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-lightgrey)
@@ -76,8 +76,8 @@ curl -fsSL https://github.com/SHOWTEX/ClaChan/releases/latest/download/install.s
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://github.com/SHOWTEX/ClaChan/releases/latest/download/install.ps1 | iex"
 ```
 
-To pin a version, download the installer and pass `--release v1.1.6` (Linux) or
-`-Release v1.1.6` (Windows).
+To pin a version, download the installer and pass `--release v1.1.7` (Linux) or
+`-Release v1.1.7` (Windows).
 
 ## Uninstall
 
@@ -117,7 +117,9 @@ Uninstall keeps each platform's configuration and database by default. Add
 - Authenticated OpenRouter catalogue with context, price, and capability badges;
   searchable, filterable, and sortable in both directions
 - Per-conversation provider routing: balanced, cheapest, fastest, lowest
-  latency, or a pinned endpoint with color-coded p50 stats
+  latency, or a pinned endpoint with color-coded p50 stats; endpoint cards show
+  OpenRouter's data-policy labels, and a per-profile no-retention setting hides
+  retaining endpoints and sends `provider.data_collection: "deny"`
 - Per-profile default model, assistant name, default system prompt, and user
   profile (your name and context)
 - Per-profile OpenRouter, Tavily, and local backend keys entered in Settings,
@@ -140,12 +142,16 @@ Uninstall keeps each platform's configuration and database by default. Add
   only and flatten them into the message body.
 - Named themes: Dark, Light, Midnight, Midnight purple, Forest, Sepia; applied
   instantly from Settings
+- Native browser spellcheck in the composer and editor, with a per-browser
+  Appearance toggle
 - Markdown rendering with file cards: inferred filename, language, size, raw-text
   viewer, download, and print/save-as-PDF
 - Export a conversation as Markdown or JSON, or print it to PDF; import a JSON
   export back into the signed-in profile
 - Edit, regenerate, delete, and copy message actions, including in-place edits
-  for both roles and branching a chat from any message
+  for both roles and branching a chat from any message; a retry after a failed
+  tool-using reply continues from the saved research instead of rerunning
+  searches, with Start over for a fresh attempt
 - Rename, delete, and switch conversations from a sidebar
 - Per-conversation system prompt
 - Works on a phone over the LAN: off-canvas sidebar, touch targets, safe areas
@@ -204,7 +210,7 @@ verifies the result is `linux/arm64`. The actual build is exactly:
 
 ```powershell
 $env:GOOS="linux"; $env:GOARCH="arm64"; $env:CGO_ENABLED="0"
-go build -trimpath -ldflags "-s -w -X main.version=1.1.6" -o clachan .
+go build -trimpath -ldflags "-s -w -X main.version=1.1.7" -o clachan .
 ```
 
 The tagged release workflow builds all four release targets. To do the same
@@ -213,7 +219,7 @@ locally, set `GOOS` and `GOARCH` to one of `linux/amd64`, `linux/arm64`,
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-  go build -trimpath -ldflags "-s -w -X main.version=1.1.6" -o clachan .
+  go build -trimpath -ldflags "-s -w -X main.version=1.1.7" -o clachan .
 ```
 
 Do **not** use a Windows build for Linux deployment: it fails with `Exec format
@@ -391,8 +397,8 @@ The database, `.env`, and service configuration are not touched.
 Tagged releases are built by GitHub Actions for all four targets:
 
 ```bash
-git tag -a v1.1.6 -m "v1.1.6"
-git push origin v1.1.6
+git tag -a v1.1.7 -m "v1.1.7"
+git push origin v1.1.7
 ```
 
 The workflow attaches the four binaries, `install.sh`, `install.ps1`, and
@@ -416,7 +422,7 @@ Session required:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/chat` | Stream a reply as SSE. Body: `conversationId`, `content`, optional `attachments` (image/PDF/text parts), `toolsEnabled`, `maxToolCalls`, `webProvider` (`openrouter`, `tavily`, or empty to follow the profile), `reasoningEffort`, `timezone`, `provider`, `model`, `action` (`regenerate`, `edit`), `messageId`. `provider` is `openrouter` or a local backend ID. Events include `meta`, `delta`, `reasoning`, `step`, `citation`, `done`, and `error`. |
+| `POST` | `/api/chat` | Stream a reply as SSE. Body: `conversationId`, `content`, optional `attachments` (image/PDF/text parts), `toolsEnabled`, `maxToolCalls`, `webProvider` (`openrouter`, `tavily`, or empty to follow the profile), `reasoningEffort`, `timezone`, `provider`, `model`, `action` (`regenerate`, `edit`), `messageId`, and `reuseTools` (regenerate only; answer from the saved steps without offering tools). `provider` is `openrouter` or a local backend ID. Events include `meta`, `delta`, `reasoning`, `step`, `citation`, `done`, and `error`. |
 | `GET` | `/api/conversations` | List conversations with a preview and the saved reasoning effort. |
 | `POST` | `/api/conversations` | Create a conversation, including initial `toolsEnabled`, `maxToolCalls`, `webProvider`, and `reasoningEffort`. |
 | `POST` | `/api/conversations/import` | Import a JSON conversation export into the signed-in profile. |
@@ -435,9 +441,9 @@ Session required:
 | `PUT` | `/api/backends/{id}` | Save a local backend (`baseUrl`, optional `label`, `model`, `apiKey`, `clearKey`). `id` may be `openrouter` to save just this profile's OpenRouter key (`apiKey` or `clearKey`). Keys are encrypted at rest and never returned. |
 | `DELETE` | `/api/backends/{id}` | Forget a local backend for this profile. |
 | `GET` | `/api/backends/{id}/models` | Proxy the backend's `/v1/models` list. The browser never contacts the LAN server directly. |
-| `GET` | `/api/model-endpoints?model=author/slug` | Cached provider endpoints with p50 latency/throughput, uptime, quantization, and native tools. |
+| `GET` | `/api/model-endpoints?model=author/slug` | Cached provider endpoints with p50 latency/throughput, uptime, quantization, native tools, and OpenRouter data-policy labels. |
 | `POST` | `/api/auth/password` | Change your password (requires the current one). |
-| `PATCH` | `/api/profile` | Change profile settings: default model and provider, assistant name, default system prompt, your name/context, ignored provider slugs, default web provider (`webProvider`), and the Tavily key (`tavilyKey` or `clearTavilyKey`). |
+| `PATCH` | `/api/profile` | Change profile settings: default model and provider, assistant name, default system prompt, your name/context, ignored provider slugs, default web provider (`webProvider`), the no-retention switch (`noDataRetention`), and the Tavily key (`tavilyKey` or `clearTavilyKey`). |
 | `GET` | `/api/profiles` | Owner only. List profiles. |
 | `POST` | `/api/profiles` | Owner only. Create a profile. |
 
@@ -472,6 +478,14 @@ must send a request body and read the stream with `fetch`.
   endpoint in the list is better than FP8. Uptime is the 24-hour figure (the
   30-minute number is usually exactly 100); the 30-minute value is in the
   tooltip.
+- **Endpoint data policies are visible and can be enforced.** The routing picker
+  labels each endpoint from OpenRouter's public provider catalogue: no prompt
+  retention (green), retains/trains/publishes prompts (red), or policy unknown
+  (amber). Enabling **Settings → Providers → Avoid providers that retain data**
+  hides retaining endpoints, clears an incompatible pinned endpoint, and sends
+  `provider.data_collection: "deny"` on every OpenRouter request. Unknown-policy
+  endpoints stay visible; the request-level deny still applies. Local backends
+  are unaffected.
 - **Ignored providers are profile settings.** Use OpenRouter provider slugs, not
   the display names shown on the privacy page: “Open Inference” is
   `open-inference`, “Sail Research” is `sail-research`. Slugs also appear as
@@ -487,6 +501,11 @@ must send a request body and read the stream with `fetch`.
   transcript at that point and streams a fresh reply. The branch button copies
   the conversation up to and including the chosen message into a new chat with
   the same provider, model, prompt, routing, tool, and reasoning settings.
+- **Retries reuse research.** If a provider fails after a reply has already run
+  web searches or fetches, **Continue from research** regenerates the answer
+  with no tools and feeds the saved results back to the model, so the same
+  searches do not run twice. **Start over** forces a fresh tool run. This also
+  works after a reload when the reply has steps but no answer text.
 - **Local backends are per profile and text-only.** Settings → Backends & keys
   stores an address, optional API key, and default model for KoboldCpp, Ollama,
   LM Studio, llama.cpp, or a custom OpenAI-compatible server. Clachan normalises
