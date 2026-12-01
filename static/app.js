@@ -5,6 +5,7 @@
 
   const PREFS = {
     theme: "clachan.theme",
+    spellcheck: "clachan.spellcheck",
     model: "clachan.model",
     lastConversation: "clachan.lastConversation",
     lastProfile: "clachan.lastProfile",
@@ -44,6 +45,7 @@
     autoRetried: false,
     retryTimer: null,
     theme: "dark",
+    spellcheck: true,
     prompts: [],
     promptFilter: "",
     editingPromptID: null,
@@ -137,10 +139,12 @@
     userName: document.getElementById("user-name"),
     userPersona: document.getElementById("user-persona"),
     ignoredProviders: document.getElementById("ignored-providers"),
+    noDataRetention: document.getElementById("no-data-retention"),
     webProvider: document.getElementById("web-provider"),
     keySettings: document.getElementById("key-settings"),
     backendSettings: document.getElementById("backend-settings"),
     theme: document.getElementById("theme"),
+    spellcheck: document.getElementById("spellcheck"),
     saveSettings: document.getElementById("save-settings"),
     settingsNote: document.getElementById("settings-note"),
     exportChat: document.getElementById("export-chat"),
@@ -389,6 +393,15 @@
       state.theme === "light" || state.theme === "sepia" ? "light" : "dark";
   }
 
+  function applySpellcheck(enabled) {
+    state.spellcheck = enabled !== false;
+    if (dom.input) dom.input.spellcheck = state.spellcheck;
+    document.querySelectorAll("textarea.edit-input").forEach((node) => {
+      node.spellcheck = state.spellcheck;
+    });
+    if (dom.spellcheck) dom.spellcheck.checked = state.spellcheck;
+  }
+
   /* -------------------------------------------------------------------- api */
 
   async function api(path, options = {}) {
@@ -436,6 +449,7 @@
     bindAuthEvents();
     bindProfileEvents();
     applyTheme(pref(PREFS.theme) || "dark");
+    applySpellcheck(pref(PREFS.spellcheck) !== "0");
 
     try {
       await refreshAuth();
@@ -1547,12 +1561,54 @@
     return items.map((item) => item.endpoint);
   }
 
+  function endpointRetainsData(endpoint) {
+    const policy = endpoint && endpoint.dataPolicy;
+    if (!policy) return false;
+    return Boolean(policy.training || policy.trainingOpenRouter || policy.retainsPrompts ||
+      policy.canPublish || policy.safetyRetention);
+  }
+
+  function endpointPolicyInfo(endpoint) {
+    const policy = endpoint && endpoint.dataPolicy;
+    if (!policy) {
+      return {
+        label: "Policy unknown",
+        tone: "warn",
+        title: "OpenRouter did not publish a data policy for this provider. The no-retention setting still asks OpenRouter to skip providers that store data.",
+      };
+    }
+
+    const flags = [];
+    if (policy.retainsPrompts) flags.push("retains prompts");
+    if (policy.training) flags.push("trains on prompts");
+    if (policy.trainingOpenRouter) flags.push("OpenRouter may train on prompts");
+    if (policy.canPublish) flags.push("can publish prompts");
+    if (policy.safetyRetention) flags.push("safety retention");
+
+    const details = [];
+    if (flags.length) details.push("Data policy: " + flags.join(", ") + ".");
+    else details.push("No prompt retention, training, or publishing reported by OpenRouter.");
+    if (policy.requiresUserIDs) details.push("Requires user IDs.");
+    if (policy.termsOfServiceURL) details.push("Terms: " + policy.termsOfServiceURL);
+    if (policy.privacyPolicyURL) details.push("Privacy: " + policy.privacyPolicyURL);
+
+    let label = flags.length ? "Privacy: " + flags.join(", ") : "No prompt retention";
+    if (policy.requiresUserIDs) label += " · user IDs required";
+    return {
+      label,
+      tone: flags.length ? "bad" : (policy.requiresUserIDs ? "warn" : "good"),
+      title: details.join("\n"),
+    };
+  }
+
   function renderEndpointList() {
     const endpoints = sortedEndpoints();
     dom.endpointList.replaceChildren();
 
     if (!endpoints.length) {
-      dom.endpointList.append(el("p", "picker-empty", "No available endpoints for this model."));
+      const noRetention = Boolean(state.profile && state.profile.noDataRetention);
+      dom.endpointList.append(el("p", "picker-empty",
+        noRetention ? "No endpoints without data retention for this model." : "No available endpoints for this model."));
       return;
     }
 
@@ -1603,6 +1659,13 @@
       if (endpoint.supportsTools) tags.append(makeTag("Tools", "tools"));
       if (endpoint.supportsCaching) tags.append(makeTag("Cache", "cache"));
       if (tags.childNodes.length) main.append(tags);
+
+      if (endpoint.dataPolicy || (state.profile && state.profile.noDataRetention)) {
+        const policy = endpointPolicyInfo(endpoint);
+        const line = el("span", "endpoint-policy policy-" + policy.tone, policy.label);
+        line.title = policy.title;
+        main.append(line);
+      }
 
       const meta = el("span", "model-meta");
       meta.append(el("span", "model-price", formatPricePair(endpoint.promptPricePerM, endpoint.completionPricePerM)));
@@ -2237,6 +2300,16 @@
     return messages[messages.length - 1] === message;
   }
 
+  // A reply that failed after running tools already has usable research. Retrying
+  // it should answer from that research instead of paying for the same searches
+  // again; "Start over" is the explicit way to rerun them. The same applies after
+  // a reload, when only the empty answer and its steps survive.
+  function canResumeFromResearch(message) {
+    if (!message || message.role !== "assistant") return false;
+    if (!Array.isArray(message.steps) || message.steps.length === 0) return false;
+    return Boolean(message.error) || !String(message.content || "").trim();
+  }
+
   function stepCard(message, step, position, key) {
     const card = el("section", "step-card");
     if (step.status && step.status !== "completed") card.classList.add("step-unfinished");
@@ -2436,7 +2509,10 @@
     if (message.role === "assistant" && realID && !state.streaming) {
       const messages = (state.current && state.current.messages) || [];
       if (messages[messages.length - 1] === message) {
-        const regenButton = iconButton("i-refresh", "Regenerate reply", "msg-action");
+        const label = canResumeFromResearch(message)
+          ? "Continue from research"
+          : "Regenerate reply";
+        const regenButton = iconButton("i-refresh", label, "msg-action");
         regenButton.addEventListener("click", () => regenerate(message));
         bar.append(regenButton);
       }
@@ -2475,10 +2551,17 @@
   function errorNote(message) {
     const note = el("div", "msg-error");
     note.append(el("span", null, message.error.message || "The reply was interrupted."));
-    const retry = el("button", "btn-small", "Try again");
+    const resume = canResumeFromResearch(message);
+    const retry = el("button", "btn-small", resume ? "Continue from research" : "Try again");
     retry.type = "button";
     retry.addEventListener("click", () => regenerate(message));
     note.append(retry);
+    if (resume) {
+      const fresh = el("button", "btn-small", "Start over");
+      fresh.type = "button";
+      fresh.addEventListener("click", () => regenerate(message, { fresh: true }));
+      note.append(fresh);
+    }
     return note;
   }
 
@@ -2545,6 +2628,7 @@
 
     const form = el("form", "edit-box" + (isUser ? "" : " edit-box-assistant"));
     const input = el("textarea", "edit-input");
+    input.spellcheck = state.spellcheck;
     input.value = message.content;
     input.rows = Math.min(10, Math.max(3, message.content.split("\n").length));
 
@@ -2786,7 +2870,7 @@
     });
   }
 
-  async function regenerate(target) {
+  async function regenerate(target, options = {}) {
     if (state.streaming || !state.current || !state.current.id) return;
 
     const messages = state.current.messages;
@@ -2795,6 +2879,11 @@
     // A retry button on an older reply must not regenerate a newer one.
     if (target && target !== last) {
       toast("Only the latest reply can be regenerated.");
+      return;
+    }
+
+    if (!options.fresh && canResumeFromResearch(last)) {
+      await regenerateAnswer(last);
       return;
     }
 
@@ -4842,8 +4931,10 @@
     dom.userName.value = (state.profile && state.profile.userName) || "";
     dom.userPersona.value = (state.profile && state.profile.userPersona) || "";
     dom.ignoredProviders.value = (state.profile && state.profile.ignoredProviders) || "";
+    dom.noDataRetention.checked = Boolean(state.profile && state.profile.noDataRetention);
     dom.webProvider.value = profileWebProvider();
     dom.theme.value = state.theme;
+    dom.spellcheck.checked = state.spellcheck;
     dom.settingsNote.textContent = state.current && state.current.id
       ? ""
       : "Saved when you send the first message.";
@@ -4893,13 +4984,16 @@
   async function saveSettings() {
     const prompt = dom.systemPrompt.value.trim();
     const theme = THEMES.includes(dom.theme.value) ? dom.theme.value : "dark";
+    const spellcheck = dom.spellcheck.checked;
     const ignored = dom.ignoredProviders.value.trim();
+    const noDataRetention = dom.noDataRetention.checked;
     const personaName = dom.personaName.value.trim();
     const personaPrompt = dom.personaPrompt.value.trim();
     const userName = dom.userName.value.trim();
     const userPersona = dom.userPersona.value.trim();
 
     const currentIgnored = (state.profile && state.profile.ignoredProviders) || "";
+    const currentNoDataRetention = Boolean(state.profile && state.profile.noDataRetention);
     const oldPersonaName = (state.profile && state.profile.personaName) || "";
     const oldPersonaPrompt = (state.profile && state.profile.personaPrompt) || "";
     const oldUserName = (state.profile && state.profile.userName) || "";
@@ -4924,6 +5018,7 @@
 
     const patch = {};
     if (ignored !== currentIgnored) patch.ignoredProviders = ignored;
+    if (noDataRetention !== currentNoDataRetention) patch.noDataRetention = noDataRetention;
     if (personaName !== oldPersonaName) patch.personaName = personaName;
     if (personaPrompt !== oldPersonaPrompt) patch.personaPrompt = personaPrompt;
     if (userName !== oldUserName) patch.userName = userName;
@@ -4939,6 +5034,7 @@
           defaultModel: updated.defaultModel || "",
           defaultProvider: updated.defaultProvider || "",
           ignoredProviders: updated.ignoredProviders || "",
+          noDataRetention: Boolean(updated.noDataRetention),
           personaName: updated.personaName || "",
           personaPrompt: updated.personaPrompt || "",
           userName: updated.userName || "",
@@ -4966,6 +5062,23 @@
         }
       }
 
+      if (patch.noDataRetention !== undefined) {
+        // The endpoint cache may contain providers the new policy hides.
+        const pinned = state.endpoints.find((endpoint) => endpoint.tag === state.providerOnly);
+        const dropPin = Boolean(patch.noDataRetention && state.providerOnly) &&
+          (!pinned || endpointRetainsData(pinned));
+        state.endpoints = [];
+        state.endpointsModel = "";
+        if (dropPin) {
+          state.providerOnly = "";
+          state.allowFallbacks = true;
+          updateRoutingTrigger();
+          if (state.current && state.current.id) {
+            persistConversationSettings({ providerOnly: "", allowFallbacks: true });
+          }
+        }
+      }
+
       if (patch.personaPrompt !== undefined && state.current && !state.current.id) {
         if (!prompt || prompt === oldPersonaPrompt) {
           state.current.systemPrompt = state.profile.personaPrompt || "";
@@ -4979,6 +5092,8 @@
 
     setPref(PREFS.theme, theme);
     applyTheme(theme);
+    setPref(PREFS.spellcheck, spellcheck ? "1" : "0");
+    applySpellcheck(spellcheck);
     dom.settings.close();
     toast("Settings saved");
   }
@@ -5570,6 +5685,11 @@
       const theme = THEMES.includes(dom.theme.value) ? dom.theme.value : "dark";
       applyTheme(theme);
       setPref(PREFS.theme, theme);
+    });
+
+    dom.spellcheck.addEventListener("change", () => {
+      setPref(PREFS.spellcheck, dom.spellcheck.checked ? "1" : "0");
+      applySpellcheck(dom.spellcheck.checked);
     });
 
     dom.settingsNav.addEventListener("click", (event) => {

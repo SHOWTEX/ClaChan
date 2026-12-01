@@ -139,7 +139,7 @@
       </div>
       <div class="composer-attachments" id="composer-attachments" hidden></div>
       <form class="composer" id="composer" autocomplete="off">
-        <textarea id="input" rows="1" placeholder="Message Clachan…" aria-label="Message" enterkeyhint="send"></textarea>
+        <textarea id="input" rows="1" placeholder="Message Clachan…" aria-label="Message" enterkeyhint="send" spellcheck="true"></textarea>
         <div class="composer-actions">
           <button class="icon-btn composer-tool" id="attach-file" type="button" aria-label="Attach image, PDF, or text file" title="Attach image, PDF, or text file">
             <svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg>
@@ -516,6 +516,15 @@
         </section>
 
         <section class="settings-panel" data-settings-panel="providers" role="tabpanel" hidden>
+          <section class="field">
+            <h3 class="settings-section-title">Data policy</h3>
+            <label class="toggle-row">
+              <input type="checkbox" id="no-data-retention">
+              <span>Avoid providers that retain data</span>
+            </label>
+            <span class="field-help">Hides endpoints that OpenRouter reports as retaining prompts, training on them, or able to publish them. Clachan also sends <code>data_collection: "deny"</code> on every OpenRouter request, so OpenRouter only routes to providers that do not collect user data. Endpoints with an unknown policy stay visible. A model with no compliant endpoint will fail instead of falling back. Applies to OpenRouter only.</span>
+          </section>
+
           <label class="field">
             <span class="field-label">Ignored providers (OpenRouter)</span>
             <span class="field-help">Use OpenRouter provider slugs, not the display names on the privacy page. For example, “Sail Research” is <code>sail-research</code>. Slugs also appear as endpoint tags in Provider routing. Separate multiple values with commas; Clachan hides matching endpoints and asks OpenRouter to skip them. This does not affect local backends.</span>
@@ -535,6 +544,15 @@
               <option value="sepia">Sepia</option>
             </select>
           </label>
+
+          <section class="field">
+            <span class="field-label">Spelling</span>
+            <label class="toggle-row">
+              <input type="checkbox" id="spellcheck" checked>
+              <span>Check spelling in messages</span>
+            </label>
+            <span class="field-help">Uses your browser's spell checker in the message box and message editor. Turn it off if you write in a language your browser does not check.</span>
+          </section>
         </section>
       </div>
     </div>

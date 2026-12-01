@@ -631,7 +631,7 @@ func (s *Server) runChatLoop(opts chatLoopOptions) chatLoopResult {
 		opts.watchdog.Reset(idleStreamTimeout)
 		var err error
 		resp, err = opts.provider.responses(opts.ctx, s.client, opts.model, input, opts.systemPrompt,
-			conversationProviderPrefs(opts.conv, ignoredProviderList(opts.profile.IgnoredProviders)),
+			conversationProviderPrefs(opts.conv, ignoredProviderList(opts.profile.IgnoredProviders), opts.profile.NoDataRetention),
 			tools, remainingCalls, opts.reasoning)
 		if err != nil {
 			if opts.requestCtx.Err() != nil {

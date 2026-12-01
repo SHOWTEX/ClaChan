@@ -201,26 +201,69 @@ type reasoningPayload struct {
 	SupportsMaxTokens bool            `json:"supports_max_tokens"`
 }
 
+// EndpointDataPolicy is the provider's published data handling from
+// OpenRouter's provider catalogue. The labels are informational; the
+// request-level data_collection=deny setting is what OpenRouter enforces.
+type EndpointDataPolicy struct {
+	Training           bool   `json:"training"`
+	TrainingOpenRouter bool   `json:"trainingOpenRouter"`
+	RetainsPrompts     bool   `json:"retainsPrompts"`
+	CanPublish         bool   `json:"canPublish"`
+	SafetyRetention    bool   `json:"safetyRetention"`
+	RequiresUserIDs    bool   `json:"requiresUserIDs"`
+	TermsOfServiceURL  string `json:"termsOfServiceURL,omitempty"`
+	PrivacyPolicyURL   string `json:"privacyPolicyURL,omitempty"`
+}
+
+// RetainsData reports whether the published policy allows the provider to
+// keep, train on, or publish prompts. requiresUserIDs is a separate privacy
+// flag and does not count as retention.
+func (p *EndpointDataPolicy) RetainsData() bool {
+	if p == nil {
+		return false
+	}
+	return p.Training || p.TrainingOpenRouter || p.RetainsPrompts || p.CanPublish || p.SafetyRetention
+}
+
 // Endpoint is one routable provider endpoint for a model.
 type Endpoint struct {
-	Name                string  `json:"name"`
-	ProviderName        string  `json:"providerName"`
-	Tag                 string  `json:"tag"`
-	ContextLength       int     `json:"contextLength"`
-	MaxCompletionTokens int     `json:"maxCompletionTokens,omitempty"`
-	PromptPricePerM     float64 `json:"promptPricePerM"`
-	CompletionPricePerM float64 `json:"completionPricePerM"`
-	Quantization        string  `json:"quantization,omitempty"`
-	ServiceTier         string  `json:"serviceTier,omitempty"`
-	Status              int     `json:"status"`
-	Available           bool    `json:"available"`
-	Uptime              float64 `json:"uptime,omitempty"`
-	Uptime30m           float64 `json:"uptime30m,omitempty"`
-	LatencyMS           float64 `json:"latencyMs,omitempty"`
-	Throughput          float64 `json:"throughput,omitempty"`
-	NativeWebSearch     bool    `json:"nativeWebSearch,omitempty"`
-	SupportsTools       bool    `json:"supportsTools,omitempty"`
-	SupportsCaching     bool    `json:"supportsCaching,omitempty"`
+	Name                string              `json:"name"`
+	ProviderName        string              `json:"providerName"`
+	Tag                 string              `json:"tag"`
+	ContextLength       int                 `json:"contextLength"`
+	MaxCompletionTokens int                 `json:"maxCompletionTokens,omitempty"`
+	PromptPricePerM     float64             `json:"promptPricePerM"`
+	CompletionPricePerM float64             `json:"completionPricePerM"`
+	Quantization        string              `json:"quantization,omitempty"`
+	ServiceTier         string              `json:"serviceTier,omitempty"`
+	Status              int                 `json:"status"`
+	Available           bool                `json:"available"`
+	Uptime              float64             `json:"uptime,omitempty"`
+	Uptime30m           float64             `json:"uptime30m,omitempty"`
+	LatencyMS           float64             `json:"latencyMs,omitempty"`
+	Throughput          float64             `json:"throughput,omitempty"`
+	NativeWebSearch     bool                `json:"nativeWebSearch,omitempty"`
+	SupportsTools       bool                `json:"supportsTools,omitempty"`
+	SupportsCaching     bool                `json:"supportsCaching,omitempty"`
+	DataPolicy          *EndpointDataPolicy `json:"dataPolicy,omitempty"`
+}
+
+// filterEndpointsByDataPolicy removes endpoints that OpenRouter reports as
+// retaining or training on prompts when the profile asks for no retention.
+// Endpoints with no published policy stay visible; the request-level
+// data_collection=deny still excludes them upstream.
+func filterEndpointsByDataPolicy(endpoints []Endpoint, noRetention bool) []Endpoint {
+	if !noRetention {
+		return endpoints
+	}
+	visible := make([]Endpoint, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if endpoint.DataPolicy != nil && endpoint.DataPolicy.RetainsData() {
+			continue
+		}
+		visible = append(visible, endpoint)
+	}
+	return visible
 }
 
 type ProviderModels struct {
@@ -251,6 +294,7 @@ type providerPreferences struct {
 	Only           []string `json:"only,omitempty"`
 	Ignore         []string `json:"ignore,omitempty"`
 	AllowFallbacks *bool    `json:"allow_fallbacks,omitempty"`
+	DataCollection string   `json:"data_collection,omitempty"`
 }
 
 type serverToolUse struct {
@@ -385,6 +429,7 @@ type modelCache struct {
 	lastOK    map[string]time.Time
 	fetchedAt time.Time
 	endpoints map[string]endpointEntry
+	policies  map[string]policyEntry
 }
 
 type endpointEntry struct {
@@ -393,9 +438,18 @@ type endpointEntry struct {
 	fetched   time.Time
 }
 
+type policyEntry struct {
+	policies map[string]*EndpointDataPolicy
+	err      string
+	fetched  time.Time
+}
+
 const (
 	endpointTTL      = 10 * time.Minute
 	endpointErrorTTL = time.Minute
+	policyTTL        = 6 * time.Hour
+	policyErrorTTL   = 10 * time.Minute
+	policyTimeout    = 4 * time.Second
 )
 
 func newModelCache(client *http.Client, log *slog.Logger) *modelCache {
@@ -406,6 +460,7 @@ func newModelCache(client *http.Client, log *slog.Logger) *modelCache {
 		errs:      make(map[string]string),
 		lastOK:    make(map[string]time.Time),
 		endpoints: make(map[string]endpointEntry),
+		policies:  make(map[string]policyEntry),
 	}
 }
 
@@ -414,6 +469,7 @@ func newModelCache(client *http.Client, log *slog.Logger) *modelCache {
 func (c *modelCache) start(ctx context.Context, providers map[string]*Provider) {
 	go func() {
 		c.refresh(ctx, providers, true)
+		c.warmPolicies(ctx, providers)
 
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
@@ -424,9 +480,23 @@ func (c *modelCache) start(ctx context.Context, providers map[string]*Provider) 
 			case <-ticker.C:
 				full := time.Since(c.fetchedAtTime()) > 6*time.Hour
 				c.refresh(ctx, providers, full)
+				c.warmPolicies(ctx, providers)
 			}
 		}
 	}()
+}
+
+// warmPolicies fills the provider data-policy cache in the background so the
+// endpoint picker can show privacy labels without waiting for the catalogue.
+func (c *modelCache) warmPolicies(ctx context.Context, providers map[string]*Provider) {
+	for _, p := range providers {
+		if p == nil || p.Local || p.dataPolicyURL() == "" {
+			continue
+		}
+		if _, err := c.providerPolicies(ctx, p); err != nil {
+			c.log.Debug("warm provider data policies", "provider", p.Label, "err", err)
+		}
+	}
 }
 
 func (c *modelCache) fetchedAtTime() time.Time {
@@ -793,9 +863,141 @@ func (c *modelCache) endpointsFor(ctx context.Context, p *Provider, modelID stri
 	return endpoints, nil
 }
 
+// providerPolicies returns OpenRouter's provider catalogue keyed by provider
+// slug. The catalogue is public, so it is cached by URL rather than by API key.
+// A failure is best-effort: endpoints still load, just without privacy labels.
+func (c *modelCache) providerPolicies(ctx context.Context, p *Provider) (map[string]*EndpointDataPolicy, error) {
+	policyURL := p.dataPolicyURL()
+	if policyURL == "" {
+		return nil, nil
+	}
+
+	now := time.Now()
+	c.mu.Lock()
+	entry, ok := c.policies[policyURL]
+	c.mu.Unlock()
+	if ok {
+		ttl := policyTTL
+		if entry.err != "" {
+			ttl = policyErrorTTL
+		}
+		if now.Sub(entry.fetched) < ttl {
+			if entry.err != "" {
+				return nil, errors.New(entry.err)
+			}
+			return entry.policies, nil
+		}
+	}
+
+	policies, err := c.fetchPolicies(ctx, policyURL)
+
+	c.mu.Lock()
+	if c.policies == nil {
+		c.policies = make(map[string]policyEntry)
+	}
+	if len(c.policies) >= 20 {
+		var oldestKey string
+		var oldest time.Time
+		for key, value := range c.policies {
+			if oldestKey == "" || value.fetched.Before(oldest) {
+				oldestKey, oldest = key, value.fetched
+			}
+		}
+		delete(c.policies, oldestKey)
+	}
+	cached := policyEntry{fetched: time.Now()}
+	if err != nil {
+		cached.err = err.Error()
+	} else {
+		cached.policies = policies
+	}
+	c.policies[policyURL] = cached
+	c.mu.Unlock()
+
+	return policies, err
+}
+
+func (c *modelCache) fetchPolicies(ctx context.Context, policyURL string) (map[string]*EndpointDataPolicy, error) {
+	ctx, cancel := context.WithTimeout(ctx, policyTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, policyURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Data []struct {
+			Slug       string              `json:"slug"`
+			DataPolicy *EndpointDataPolicy `json:"dataPolicy"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode provider policies: %w", err)
+	}
+
+	policies := make(map[string]*EndpointDataPolicy, len(payload.Data))
+	for _, provider := range payload.Data {
+		slug := strings.ToLower(strings.TrimSpace(provider.Slug))
+		if slug == "" || provider.DataPolicy == nil {
+			continue
+		}
+		policies[slug] = provider.DataPolicy
+	}
+	if len(policies) == 0 {
+		return nil, errors.New("no provider data policies returned")
+	}
+	return policies, nil
+}
+
+// attachEndpointPolicies joins an endpoint to its provider policy. Tags look
+// like "deepinfra/fp4/flex" or "google-vertex/us-east5"; the first segment is
+// the provider slug.
+func attachEndpointPolicies(endpoints []Endpoint, policies map[string]*EndpointDataPolicy) {
+	if len(policies) == 0 {
+		return
+	}
+	for i := range endpoints {
+		tag := strings.ToLower(endpoints[i].Tag)
+		if policy, ok := policies[tag]; ok {
+			endpoints[i].DataPolicy = policy
+			continue
+		}
+		slug := tag
+		if index := strings.IndexByte(slug, '/'); index >= 0 {
+			slug = slug[:index]
+		}
+		if policy, ok := policies[slug]; ok {
+			endpoints[i].DataPolicy = policy
+		}
+	}
+}
+
 func (c *modelCache) fetchEndpoints(ctx context.Context, p *Provider, modelID string) ([]Endpoint, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+
+	// The privacy catalogue is fetched alongside the endpoints. It has its own
+	// short timeout, so a slow catalogue cannot hold up the provider list.
+	policyCh := make(chan map[string]*EndpointDataPolicy, 1)
+	go func() {
+		policies, err := c.providerPolicies(ctx, p)
+		if err != nil {
+			c.log.Debug("load provider data policies", "provider", p.Label, "err", err)
+		}
+		policyCh <- policies
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.endpointsURL(modelID), nil)
 	if err != nil {
@@ -899,6 +1101,13 @@ func (c *modelCache) fetchEndpoints(ctx context.Context, p *Provider, modelID st
 		endpoints = append(endpoints, ep)
 	}
 
+	var policies map[string]*EndpointDataPolicy
+	select {
+	case policies = <-policyCh:
+	case <-ctx.Done():
+	}
+	attachEndpointPolicies(endpoints, policies)
+
 	if len(endpoints) == 0 {
 		return nil, errors.New("no endpoints returned")
 	}
@@ -923,6 +1132,29 @@ func (p *Provider) endpointsURL(modelID string) string {
 		parts[i] = url.PathEscape(parts[i])
 	}
 	return p.BaseURL + "/models/" + strings.Join(parts, "/") + "/endpoints"
+}
+
+// dataPolicyURL points at the public provider catalogue that backs the
+// privacy labels on OpenRouter's model pages. It only exists for the standard
+// /api/v1 base; custom OpenAI-compatible servers have no such catalogue.
+func (p *Provider) dataPolicyURL() string {
+	if p == nil || p.Local {
+		return ""
+	}
+	u, err := url.Parse(strings.TrimSpace(p.BaseURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	path := strings.TrimRight(u.Path, "/")
+	const apiSuffix = "/api/v1"
+	if !strings.HasSuffix(path, apiSuffix) {
+		return ""
+	}
+	u.Path = strings.TrimSuffix(path, apiSuffix) + "/api/frontend/v1/public/catalog/all-providers"
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 // validModelID keeps the endpoint proxy from being used to walk arbitrary

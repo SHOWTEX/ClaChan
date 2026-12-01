@@ -1193,6 +1193,32 @@ func TestChatSpecificProviderRouting(t *testing.T) {
 	}
 }
 
+func TestChatNoDataRetention(t *testing.T) {
+	var gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+		emitTextResponse(w, "ok", []string{"ok"})
+	}))
+	defer upstream.Close()
+
+	env := newTestEnv(t, upstream)
+	env.profile.NoDataRetention = true
+	conv, err := env.s.store.createConversation(context.Background(), env.profile.ID,
+		providerOpenRouter, "test/model", "", "", "", true, true, defaultToolCalls, "")
+	if err != nil {
+		t.Fatalf("createConversation: %v", err)
+	}
+
+	rec := postChat(t, env.s, env.profile, fmt.Sprintf(`{"conversationId":%q,"content":"private"}`, conv.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(gotBody, `"provider":{"data_collection":"deny"}`) {
+		t.Fatalf("upstream body missing data_collection: %s", gotBody)
+	}
+}
+
 func TestBuildSystemPrompt(t *testing.T) {
 	got := buildSystemPrompt("Be precise.", "Clachan", "Ada", "Works on embedded systems.")
 	want := "Your name is Clachan.\n\nBe precise.\n\n## About the user\nThe user's name is Ada.\nWorks on embedded systems."
@@ -1216,7 +1242,7 @@ func TestBuildSystemPrompt(t *testing.T) {
 func TestConversationProviderPrefsIgnoresPinnedIgnoredProvider(t *testing.T) {
 	conv := &Conversation{ProviderOnly: "deepinfra/turbo", AllowFallbacks: false}
 
-	prefs := conversationProviderPrefs(conv, []string{"DeepInfra"})
+	prefs := conversationProviderPrefs(conv, []string{"DeepInfra"}, false)
 	if prefs == nil || len(prefs.Only) != 0 {
 		t.Fatalf("ignored pin still sent: %+v", prefs)
 	}
@@ -1224,13 +1250,18 @@ func TestConversationProviderPrefsIgnoresPinnedIgnoredProvider(t *testing.T) {
 		t.Fatalf("ignore list = %+v", prefs.Ignore)
 	}
 
-	prefs = conversationProviderPrefs(conv, []string{"groq"})
+	prefs = conversationProviderPrefs(conv, []string{"groq"}, false)
 	if len(prefs.Only) != 1 || prefs.Only[0] != "deepinfra/turbo" || prefs.AllowFallbacks == nil || *prefs.AllowFallbacks {
 		t.Fatalf("pinned prefs = %+v", prefs)
 	}
 
-	if prefs := conversationProviderPrefs(&Conversation{}, nil); prefs != nil {
+	if prefs := conversationProviderPrefs(&Conversation{}, nil, false); prefs != nil {
 		t.Fatalf("empty prefs = %+v", prefs)
+	}
+
+	prefs = conversationProviderPrefs(&Conversation{}, nil, true)
+	if prefs == nil || prefs.DataCollection != "deny" {
+		t.Fatalf("no-retention prefs = %+v", prefs)
 	}
 }
 
@@ -1327,7 +1358,7 @@ func TestChatRegenerateReusesResearchWithoutTools(t *testing.T) {
 		t.Fatalf("rewrite must not offer server tools:\n%s", gotBody)
 	}
 	for _, want := range []string{
-		"This answer is being rewritten from research that already ran",
+		"This reply is being produced from research that already ran",
 		"Example result",
 		"https://example.com/a",
 	} {

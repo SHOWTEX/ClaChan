@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS profiles (
   openrouter_key TEXT NOT NULL DEFAULT '',
   tavily_key     TEXT NOT NULL DEFAULT '',
   web_provider   TEXT NOT NULL DEFAULT 'openrouter',
+  no_data_retention INTEGER NOT NULL DEFAULT 0,
   created_at     INTEGER NOT NULL
 );`
 
@@ -188,6 +189,7 @@ type Profile struct {
 	UserName         string `json:"userName,omitempty"`
 	UserPersona      string `json:"userPersona,omitempty"`
 	WebProvider      string `json:"webProvider,omitempty"`
+	NoDataRetention  bool   `json:"noDataRetention"`
 	HasOpenRouterKey bool   `json:"hasOpenRouterKey,omitempty"`
 	HasTavilyKey     bool   `json:"hasTavilyKey,omitempty"`
 	CreatedAt        int64  `json:"createdAt"`
@@ -297,6 +299,7 @@ func openStore(path string) (*Store, error) {
 		{"openrouter_key", "openrouter_key TEXT NOT NULL DEFAULT ''"},
 		{"tavily_key", "tavily_key TEXT NOT NULL DEFAULT ''"},
 		{"web_provider", "web_provider TEXT NOT NULL DEFAULT 'openrouter'"},
+		{"no_data_retention", "no_data_retention INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(ctx, db, "profiles", column.name, column.declaration); err != nil {
 			db.Close()
@@ -446,6 +449,7 @@ func (s *Store) listProfiles(ctx context.Context) ([]Profile, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, is_owner, default_model, default_provider, ignored_providers,
 		        persona_name, persona_prompt, user_name, user_persona, web_provider,
+		        no_data_retention,
 		        (openrouter_key != ''), (tavily_key != ''), created_at
 		 FROM profiles ORDER BY created_at, name`)
 	if err != nil {
@@ -458,7 +462,7 @@ func (s *Store) listProfiles(ctx context.Context) ([]Profile, error) {
 		var p Profile
 		if err := rows.Scan(&p.ID, &p.Name, &p.IsOwner, &p.DefaultModel, &p.DefaultProvider,
 			&p.IgnoredProviders, &p.PersonaName, &p.PersonaPrompt, &p.UserName, &p.UserPersona,
-			&p.WebProvider, &p.HasOpenRouterKey, &p.HasTavilyKey, &p.CreatedAt); err != nil {
+			&p.WebProvider, &p.NoDataRetention, &p.HasOpenRouterKey, &p.HasTavilyKey, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -470,6 +474,7 @@ func (s *Store) profileByID(ctx context.Context, id string) (*profileAuth, error
 	return s.scanProfileAuth(ctx, `
 		SELECT id, name, is_owner, default_model, default_provider, ignored_providers,
 		       persona_name, persona_prompt, user_name, user_persona, web_provider,
+		       no_data_retention,
 		       (openrouter_key != ''), (tavily_key != ''), created_at,
 		       password_hash, password_salt, password_iters
 		FROM profiles WHERE id = ?`, id)
@@ -479,6 +484,7 @@ func (s *Store) profileByName(ctx context.Context, name string) (*profileAuth, e
 	return s.scanProfileAuth(ctx, `
 		SELECT id, name, is_owner, default_model, default_provider, ignored_providers,
 		       persona_name, persona_prompt, user_name, user_persona, web_provider,
+		       no_data_retention,
 		       (openrouter_key != ''), (tavily_key != ''), created_at,
 		       password_hash, password_salt, password_iters
 		FROM profiles WHERE name = ? COLLATE NOCASE`, name)
@@ -489,7 +495,7 @@ func (s *Store) scanProfileAuth(ctx context.Context, query string, arg any) (*pr
 	err := s.db.QueryRowContext(ctx, query, arg).Scan(
 		&p.ID, &p.Name, &p.IsOwner, &p.DefaultModel, &p.DefaultProvider, &p.IgnoredProviders,
 		&p.PersonaName, &p.PersonaPrompt, &p.UserName, &p.UserPersona, &p.WebProvider,
-		&p.HasOpenRouterKey, &p.HasTavilyKey, &p.CreatedAt,
+		&p.NoDataRetention, &p.HasOpenRouterKey, &p.HasTavilyKey, &p.CreatedAt,
 		&p.PasswordHash, &p.PasswordSalt, &p.PasswordIters,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -538,6 +544,22 @@ func (s *Store) updateProfileDefaultModel(ctx context.Context, profileID, provid
 func (s *Store) updateProfileIgnoredProviders(ctx context.Context, profileID, ignored string) error {
 	res, err := s.db.ExecContext(ctx,
 		"UPDATE profiles SET ignored_providers = ? WHERE id = ?", ignored, profileID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) updateProfileNoDataRetention(ctx context.Context, profileID string, enabled bool) error {
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE profiles SET no_data_retention = ? WHERE id = ?", boolInt(enabled), profileID)
 	if err != nil {
 		return err
 	}
@@ -840,13 +862,14 @@ func (s *Store) sessionProfile(ctx context.Context, tokenHash string, now int64)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT p.id, p.name, p.is_owner, p.default_model, p.default_provider, p.ignored_providers,
 		       p.persona_name, p.persona_prompt, p.user_name, p.user_persona, p.web_provider,
+		       p.no_data_retention,
 		       (p.openrouter_key != ''), (p.tavily_key != ''), p.created_at
 		FROM sessions s
 		JOIN profiles p ON p.id = s.profile_id
 		WHERE s.token_hash = ? AND s.expires_at > ?`, tokenHash, now).
 		Scan(&p.ID, &p.Name, &p.IsOwner, &p.DefaultModel, &p.DefaultProvider, &p.IgnoredProviders,
 			&p.PersonaName, &p.PersonaPrompt, &p.UserName, &p.UserPersona, &p.WebProvider,
-			&p.HasOpenRouterKey, &p.HasTavilyKey, &p.CreatedAt)
+			&p.NoDataRetention, &p.HasOpenRouterKey, &p.HasTavilyKey, &p.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

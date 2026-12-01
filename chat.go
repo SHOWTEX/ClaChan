@@ -440,7 +440,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		resp, err = provider.localResponses(upCtx, s.client, model, localMsgs)
 	} else {
 		resp, err = provider.responses(upCtx, s.client, model, msgs, systemPrompt,
-			conversationProviderPrefs(conv, ignoredProviderList(profile.IgnoredProviders)),
+			conversationProviderPrefs(conv, ignoredProviderList(profile.IgnoredProviders), profile.NoDataRetention),
 			serverTools, toolCalls, reasoning)
 	}
 	if err != nil {
@@ -688,8 +688,11 @@ func buildSystemPrompt(convPrompt, assistantName, userName, userPersona string) 
 	return strings.Join(parts, "\n\n")
 }
 
-func conversationProviderPrefs(conv *Conversation, ignored []string) *providerPreferences {
+func conversationProviderPrefs(conv *Conversation, ignored []string, noRetention bool) *providerPreferences {
 	prefs := &providerPreferences{Ignore: ignored}
+	if noRetention {
+		prefs.DataCollection = "deny"
+	}
 
 	if conv != nil {
 		if conv.ProviderOnly != "" && !endpointIgnored(Endpoint{Tag: conv.ProviderOnly}, ignored) {
@@ -703,7 +706,7 @@ func conversationProviderPrefs(conv *Conversation, ignored []string) *providerPr
 		}
 	}
 
-	if len(prefs.Ignore) == 0 && prefs.Sort == "" {
+	if len(prefs.Ignore) == 0 && prefs.Sort == "" && prefs.DataCollection == "" {
 		return nil
 	}
 	return prefs

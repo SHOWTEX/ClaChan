@@ -200,6 +200,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		profiles[i].PersonaPrompt = ""
 		profiles[i].UserName = ""
 		profiles[i].UserPersona = ""
+		profiles[i].NoDataRetention = false
 	}
 
 	writeJSON(w, http.StatusOK, struct {
@@ -418,6 +419,7 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		UserName         *string `json:"userName"`
 		UserPersona      *string `json:"userPersona"`
 		WebProvider      *string `json:"webProvider"`
+		NoDataRetention  *bool   `json:"noDataRetention"`
 		TavilyKey        *string `json:"tavilyKey"`
 		ClearTavilyKey   bool    `json:"clearTavilyKey"`
 	}
@@ -428,7 +430,8 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	if req.DefaultModel == nil && req.DefaultProvider == nil && req.IgnoredProviders == nil &&
 		req.PersonaName == nil && req.PersonaPrompt == nil &&
 		req.UserName == nil && req.UserPersona == nil &&
-		req.WebProvider == nil && req.TavilyKey == nil && !req.ClearTavilyKey {
+		req.WebProvider == nil && req.NoDataRetention == nil &&
+		req.TavilyKey == nil && !req.ClearTavilyKey {
 		writeError(w, http.StatusBadRequest, "bad_request", "No profile settings to update.", 0)
 		return
 	}
@@ -518,6 +521,18 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 			}
 			s.log.Error("update web provider", "err", err)
 			writeError(w, http.StatusInternalServerError, "storage", "Could not save the web provider.", 0)
+			return
+		}
+	}
+
+	if req.NoDataRetention != nil {
+		if err := s.store.updateProfileNoDataRetention(r.Context(), profile.ID, *req.NoDataRetention); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "Profile not found.", 0)
+				return
+			}
+			s.log.Error("update data retention setting", "err", err)
+			writeError(w, http.StatusInternalServerError, "storage", "Could not save the data policy setting.", 0)
 			return
 		}
 	}

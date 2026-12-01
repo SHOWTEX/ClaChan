@@ -193,6 +193,17 @@ func TestAuthEndToEnd(t *testing.T) {
 		t.Fatalf("invalid ignored providers = %d, want 400", code)
 	}
 
+	// The no-retention setting is profile-scoped and stays out of the public list.
+	code, data = doJSON(t, client, http.MethodPatch, base+"/api/profile",
+		map[string]any{"noDataRetention": true}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("set no retention = %d, body = %s", code, data)
+	}
+	status = getStatus(t, client, base)
+	if status.Current == nil || !status.Current.NoDataRetention {
+		t.Fatalf("no retention in status = %+v", status.Current)
+	}
+
 	// Persona settings are profile-level and default new chats.
 	code, data = doJSON(t, client, http.MethodPatch, base+"/api/profile",
 		map[string]string{"personaName": "Ada's assistant", "personaPrompt": "Be precise."}, nil)
@@ -207,7 +218,7 @@ func TestAuthEndToEnd(t *testing.T) {
 	publicStatus := getStatus(t, newCookieClient(t), base)
 	if publicStatus.Current != nil || len(publicStatus.Profiles) != 1 ||
 		publicStatus.Profiles[0].PersonaPrompt != "" || publicStatus.Profiles[0].DefaultModel != "" ||
-		publicStatus.Profiles[0].UserPersona != "" {
+		publicStatus.Profiles[0].UserPersona != "" || publicStatus.Profiles[0].NoDataRetention {
 		t.Fatalf("public status leaked profile settings = %+v", publicStatus)
 	}
 	code, data = doJSON(t, client, http.MethodPatch, base+"/api/profile",

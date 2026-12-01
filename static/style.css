@@ -1194,6 +1194,21 @@ a {
   margin-top: 3px;
 }
 
+.endpoint-policy {
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.endpoint-policy.policy-good { color: #8fe0b0; }
+.endpoint-policy.policy-warn { color: #f0c674; }
+.endpoint-policy.policy-bad { color: #f08a8a; }
+
+[data-theme="light"] .endpoint-policy.policy-good { color: #18794e; }
+[data-theme="light"] .endpoint-policy.policy-warn { color: #8a5a00; }
+[data-theme="light"] .endpoint-policy.policy-bad { color: #a12626; }
+
 .toggle-row {
   display: flex;
   align-items: center;

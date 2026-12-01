@@ -233,7 +233,7 @@ func activitiesFromSteps(steps []ChatStep) []ToolActivity {
 	return activities
 }
 
-// researchBrief renders earlier tool steps as plain text for a rewrite that
+// researchBrief renders earlier tool steps as plain text for a reply that
 // runs with tools disabled. The model answers from this evidence instead of
 // searching again. Results are bounded so a long research trail cannot crowd
 // out the conversation.
@@ -244,7 +244,7 @@ func researchBrief(steps []ChatStep) string {
 	const budget = 48000
 
 	var b strings.Builder
-	b.WriteString("This answer is being rewritten from research that already ran. ")
+	b.WriteString("This reply is being produced from research that already ran. ")
 	b.WriteString("Use the previous tool results below as the evidence and answer the user's question directly. ")
 	b.WriteString("No tools are available for this turn, so do not say you ran new searches or fetches.\n")
 

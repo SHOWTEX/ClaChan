@@ -241,6 +241,96 @@ func TestFetchEndpoints(t *testing.T) {
 	}
 }
 
+func TestDataPolicyURL(t *testing.T) {
+	cases := []struct {
+		base string
+		want string
+	}{
+		{"https://openrouter.ai/api/v1", "https://openrouter.ai/api/frontend/v1/public/catalog/all-providers"},
+		{"https://openrouter.ai/api/v1/", "https://openrouter.ai/api/frontend/v1/public/catalog/all-providers"},
+		{"https://proxy.example/openrouter/api/v1", "https://proxy.example/openrouter/api/frontend/v1/public/catalog/all-providers"},
+		{"http://127.0.0.1:8791/v1", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		provider := &Provider{BaseURL: tc.base}
+		if got := provider.dataPolicyURL(); got != tc.want {
+			t.Errorf("dataPolicyURL(%q) = %q, want %q", tc.base, got, tc.want)
+		}
+	}
+	if got := (&Provider{BaseURL: "https://openrouter.ai/api/v1", Local: true}).dataPolicyURL(); got != "" {
+		t.Errorf("local dataPolicyURL = %q, want empty", got)
+	}
+}
+
+func TestFetchEndpointsDataPolicy(t *testing.T) {
+	var policyCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/models/deepseek/test/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":{"endpoints":[
+			{"name":"Clean","provider_name":"Clean","tag":"clean","status":0,
+			 "pricing":{"prompt":"0","completion":"0"}},
+			{"name":"Retaining","provider_name":"Retaining","tag":"retaining/fp8","status":0,
+			 "pricing":{"prompt":"0","completion":"0"}},
+			{"name":"Unknown","provider_name":"Unknown","tag":"unknown","status":0,
+			 "pricing":{"prompt":"0","completion":"0"}}
+		]}}`)
+	})
+	mux.HandleFunc("/api/frontend/v1/public/catalog/all-providers", func(w http.ResponseWriter, r *http.Request) {
+		policyCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":[
+			{"slug":"clean","dataPolicy":{"training":false,"trainingOpenRouter":false,
+			 "retainsPrompts":false,"canPublish":false,"safetyRetention":false,
+			 "requiresUserIDs":false,"termsOfServiceURL":"https://clean.example/terms",
+			 "privacyPolicyURL":"https://clean.example/privacy"}},
+			{"slug":"retaining","dataPolicy":{"training":true,"trainingOpenRouter":false,
+			 "retainsPrompts":true,"canPublish":false,"safetyRetention":false,
+			 "requiresUserIDs":false}}
+		]}`)
+	})
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	provider := &Provider{ID: providerOpenRouter, BaseURL: upstream.URL + "/api/v1", APIKey: "secret-key"}
+	cache := newModelCache(upstream.Client(), testLogger())
+
+	endpoints, err := cache.endpointsFor(context.Background(), provider, "deepseek/test")
+	if err != nil {
+		t.Fatalf("endpointsFor: %v", err)
+	}
+	if len(endpoints) != 3 {
+		t.Fatalf("endpoints = %d", len(endpoints))
+	}
+
+	clean := endpoints[0]
+	if clean.DataPolicy == nil || clean.DataPolicy.RetainsData() {
+		t.Fatalf("clean policy = %+v", clean.DataPolicy)
+	}
+	if clean.DataPolicy.TermsOfServiceURL != "https://clean.example/terms" ||
+		clean.DataPolicy.PrivacyPolicyURL != "https://clean.example/privacy" {
+		t.Fatalf("clean policy links = %+v", clean.DataPolicy)
+	}
+	if endpoints[1].DataPolicy == nil || !endpoints[1].DataPolicy.RetainsData() {
+		t.Fatalf("retaining policy = %+v", endpoints[1].DataPolicy)
+	}
+	if endpoints[2].DataPolicy != nil {
+		t.Fatalf("unknown policy = %+v", endpoints[2].DataPolicy)
+	}
+	if policyCalls.Load() != 1 {
+		t.Fatalf("policy calls = %d, want 1", policyCalls.Load())
+	}
+
+	filtered := filterEndpointsByDataPolicy(endpoints, true)
+	if len(filtered) != 2 || filtered[0].Tag != "clean" || filtered[1].Tag != "unknown" {
+		t.Fatalf("filtered endpoints = %+v", filtered)
+	}
+	if all := filterEndpointsByDataPolicy(endpoints, false); len(all) != 3 {
+		t.Fatalf("unfiltered endpoints = %d", len(all))
+	}
+}
+
 func TestValidModelID(t *testing.T) {
 	good := []string{"openai/gpt-4", "deepseek/deepseek-r1", "~anthropic/claude-sonnet-4", "google/gemini-3:free"}
 	bad := []string{"", "gpt-4", "/gpt", "openai/", "openai/../secret", "openai/gpt 4", "openai/gpt?x=1"}

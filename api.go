@@ -206,6 +206,7 @@ func (s *Server) handleModelEndpoints(w http.ResponseWriter, r *http.Request) {
 		}
 		visible = append(visible, endpoint)
 	}
+	visible = filterEndpointsByDataPolicy(visible, profile.NoDataRetention)
 	writeJSON(w, http.StatusOK, map[string]any{"endpoints": visible})
 }
 
