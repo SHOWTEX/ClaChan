@@ -1798,6 +1798,11 @@
       const rename = iconButton("i-edit", "Rename conversation");
       rename.addEventListener("click", (event) => {
         event.stopPropagation();
+        const editing = item.querySelector(".conv-rename");
+        if (editing && typeof editing.finishRename === "function") {
+          editing.finishRename(true);
+          return;
+        }
         beginRename(item, conversation);
       });
       const remove = iconButton("i-trash", "Delete conversation");
@@ -2014,13 +2019,19 @@
   }
 
   function beginRename(item, conversation) {
-    const titleNode = item.querySelector(".conv-title");
-    if (!titleNode) return;
+    const open = item.querySelector(".conv-open");
+    if (!open) return;
 
     const input = el("input", "conv-rename");
     input.value = conversation.title || "";
     input.maxLength = 200;
-    titleNode.replaceWith(input);
+
+    // Keep the field outside the conversation button. Interactive content inside
+    // a button makes a click or spacebar activate the button, which re-renders
+    // the sidebar and saves the rename by accident.
+    const editor = el("div", "conv-rename-box");
+    editor.append(input);
+    open.replaceWith(editor);
     input.focus();
     input.select();
 
@@ -2028,6 +2039,7 @@
     const finish = async (save) => {
       if (finished) return;
       finished = true;
+      delete input.finishRename;
 
       const title = input.value.trim();
       if (!save || !title || title === conversation.title) {
@@ -2050,6 +2062,7 @@
       }
       renderConversations();
     };
+    input.finishRename = finish;
 
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
@@ -2060,7 +2073,9 @@
         finish(false);
       }
     });
-    input.addEventListener("blur", () => finish(true));
+    // Blur deliberately does not save. Clicking inside the field, selecting
+    // text, or pressing space must not commit the title; Enter or the edit
+    // button does.
   }
 
   async function persistConversationSettings(patch) {

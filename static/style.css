@@ -425,6 +425,13 @@ a {
   opacity: 1;
 }
 
+.conv-rename-box {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  padding: 9px 10px;
+}
+
 .conv-rename {
   width: 100%;
   padding: 2px 4px;
