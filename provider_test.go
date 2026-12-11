@@ -241,6 +241,120 @@ func TestFetchEndpoints(t *testing.T) {
 	}
 }
 
+func TestEndpointsForLatestAlias(t *testing.T) {
+	var modelCalls atomic.Int32
+	var targetCalls atomic.Int32
+	var teeCalls atomic.Int32
+	var datedCalls atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/models/user", func(w http.ResponseWriter, r *http.Request) {
+		modelCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":[
+			{"id":"~vendor/flagship-latest","name":"Flagship Latest","canonical_slug":"~vendor/flagship-latest",
+			 "alias_target":{"slug":"vendor/flagship-2","name":"Flagship 2"},
+			 "context_length":128000,"pricing":{"prompt":"0.000001","completion":"0.000002"},
+			 "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+			 "supported_parameters":[],"top_provider":{}},
+			{"id":"~vendor/flagship-latest:tee","name":"Flagship Latest TEE",
+			 "canonical_slug":"~vendor/flagship-latest",
+			 "alias_target":{"slug":"vendor/flagship-2","name":"Flagship 2"},
+			 "context_length":128000,"pricing":{"prompt":"0.000001","completion":"0.000002"},
+			 "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+			 "supported_parameters":[],"top_provider":{}},
+			{"id":"vendor/dated-latest","name":"Dated Latest",
+			 "canonical_slug":"vendor/dated-2026",
+			 "context_length":128000,"pricing":{"prompt":"0.000001","completion":"0.000002"},
+			 "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+			 "supported_parameters":[],"top_provider":{}}
+		],"links":{"next":null}}`)
+	})
+	emptyEndpoints := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":{"endpoints":[]}}`)
+	}
+	mux.HandleFunc("/models/~vendor/flagship-latest/endpoints", emptyEndpoints)
+	mux.HandleFunc("/models/~vendor/flagship-latest:tee/endpoints", emptyEndpoints)
+	mux.HandleFunc("/models/vendor/dated-latest/endpoints", emptyEndpoints)
+	mux.HandleFunc("/models/vendor/flagship-2/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":{"endpoints":[
+			{"name":"Target","provider_name":"Target","tag":"target/fp8","status":0,
+			 "pricing":{"prompt":"0","completion":"0"}}
+		]}}`)
+	})
+	mux.HandleFunc("/models/vendor/flagship-2:tee/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		teeCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":{"endpoints":[
+			{"name":"Target TEE","provider_name":"Target TEE","tag":"target-tee/fp8","status":0,
+			 "pricing":{"prompt":"0","completion":"0"}}
+		]}}`)
+	})
+	mux.HandleFunc("/models/vendor/dated-2026/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		datedCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":{"endpoints":[
+			{"name":"Dated","provider_name":"Dated","tag":"dated/fp8","status":0,
+			 "pricing":{"prompt":"0","completion":"0"}}
+		]}}`)
+	})
+
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	provider := &Provider{ID: providerOpenRouter, BaseURL: upstream.URL, APIKey: "secret-key"}
+	cache := newModelCache(upstream.Client(), testLogger())
+
+	endpoints, err := cache.endpointsFor(context.Background(), provider, "~vendor/flagship-latest")
+	if err != nil {
+		t.Fatalf("alias endpointsFor: %v", err)
+	}
+	if len(endpoints) != 1 || endpoints[0].Tag != "target/fp8" {
+		t.Fatalf("alias endpoints = %+v", endpoints)
+	}
+	if targetCalls.Load() != 1 {
+		t.Fatalf("target calls = %d, want 1", targetCalls.Load())
+	}
+
+	// The resolved list is cached under the alias, so the picker reopening
+	// does not hit upstream again.
+	if _, err := cache.endpointsFor(context.Background(), provider, "~vendor/flagship-latest"); err != nil {
+		t.Fatalf("cached alias endpointsFor: %v", err)
+	}
+	if targetCalls.Load() != 1 {
+		t.Fatalf("target calls after cache = %d, want 1", targetCalls.Load())
+	}
+
+	tee, err := cache.endpointsFor(context.Background(), provider, "~vendor/flagship-latest:tee")
+	if err != nil {
+		t.Fatalf("tee endpointsFor: %v", err)
+	}
+	if len(tee) != 1 || tee[0].Tag != "target-tee/fp8" {
+		t.Fatalf("tee endpoints = %+v", tee)
+	}
+	if teeCalls.Load() != 1 {
+		t.Fatalf("tee calls = %d, want 1", teeCalls.Load())
+	}
+
+	dated, err := cache.endpointsFor(context.Background(), provider, "vendor/dated-latest")
+	if err != nil {
+		t.Fatalf("dated endpointsFor: %v", err)
+	}
+	if len(dated) != 1 || dated[0].Tag != "dated/fp8" {
+		t.Fatalf("dated endpoints = %+v", dated)
+	}
+	if datedCalls.Load() != 1 {
+		t.Fatalf("dated calls = %d, want 1", datedCalls.Load())
+	}
+
+	if modelCalls.Load() != 1 {
+		t.Fatalf("model calls = %d, want 1", modelCalls.Load())
+	}
+}
+
 func TestDataPolicyURL(t *testing.T) {
 	cases := []struct {
 		base string

@@ -166,6 +166,7 @@ type Model struct {
 	ID                  string         `json:"id"`
 	Name                string         `json:"name"`
 	CanonicalSlug       string         `json:"canonicalSlug,omitempty"`
+	AliasTarget         string         `json:"aliasTarget,omitempty"`
 	ContextLength       int            `json:"contextLength,omitempty"`
 	Created             int64          `json:"created,omitempty"`
 	PromptPricePerM     float64        `json:"promptPricePerM,omitempty"`
@@ -602,8 +603,12 @@ func (c *modelCache) fetch(ctx context.Context, p *Provider) ([]Model, error) {
 				ID            string `json:"id"`
 				Name          string `json:"name"`
 				CanonicalSlug string `json:"canonical_slug"`
-				Created       int64  `json:"created"`
-				ContextLength int    `json:"context_length"`
+				AliasTarget   struct {
+					Slug string `json:"slug"`
+					Name string `json:"name"`
+				} `json:"alias_target"`
+				Created       int64 `json:"created"`
+				ContextLength int   `json:"context_length"`
 				Pricing       struct {
 					Prompt     string `json:"prompt"`
 					Completion string `json:"completion"`
@@ -637,9 +642,10 @@ func (c *modelCache) fetch(ctx context.Context, p *Provider) ([]Model, error) {
 				continue
 			}
 			seen[m.ID] = true
-			models = append(models, normalizeModel(m.ID, m.Name, m.CanonicalSlug, m.Created, m.ContextLength,
-				m.Pricing.Prompt, m.Pricing.Completion, m.Architecture.InputModalities,
-				m.SupportedParameters, m.Reasoning, m.TopProvider.MaxCompletionTokens, m.TopProvider.IsModerated))
+			models = append(models, normalizeModel(m.ID, m.Name, m.CanonicalSlug, m.AliasTarget.Slug,
+				m.Created, m.ContextLength, m.Pricing.Prompt, m.Pricing.Completion,
+				m.Architecture.InputModalities, m.SupportedParameters, m.Reasoning,
+				m.TopProvider.MaxCompletionTokens, m.TopProvider.IsModerated))
 		}
 
 		next = resolveNextURL(next, payload.Links.Next)
@@ -665,7 +671,7 @@ func supportsTextOutput(all []string) bool {
 	return false
 }
 
-func normalizeModel(id, name, slug string, created int64, contextLength int,
+func normalizeModel(id, name, slug, aliasTarget string, created int64, contextLength int,
 	promptPrice, completionPrice string, inputModalities, supported []string,
 	reasoning *reasoningPayload, maxCompletion *int, moderated bool) Model {
 
@@ -679,6 +685,7 @@ func normalizeModel(id, name, slug string, created int64, contextLength int,
 		ID:                  id,
 		Name:                name,
 		CanonicalSlug:       slug,
+		AliasTarget:         aliasTarget,
 		ContextLength:       contextLength,
 		Created:             created,
 		PromptPricePerM:     prompt,
@@ -822,7 +829,7 @@ func (c *modelCache) endpointsFor(ctx context.Context, p *Provider, modelID stri
 	c.mu.Unlock()
 	if ok {
 		ttl := endpointTTL
-		if entry.err != "" {
+		if entry.err != "" || len(entry.endpoints) == 0 {
 			ttl = endpointErrorTTL
 		}
 		if now.Sub(entry.fetched) < ttl {
@@ -834,6 +841,14 @@ func (c *modelCache) endpointsFor(ctx context.Context, p *Provider, modelID stri
 	}
 
 	endpoints, err := c.fetchEndpoints(ctx, p, modelID)
+	if err == nil && len(endpoints) == 0 {
+		// OpenRouter's "latest" aliases (for example
+		// ~openai/gpt-sol-latest) return an empty endpoint list. The providers
+		// live on the concrete model the alias currently points at.
+		if target := c.aliasTargetFor(ctx, p, modelID); target != "" {
+			endpoints, err = c.fetchEndpoints(ctx, p, target)
+		}
+	}
 
 	c.mu.Lock()
 	if c.endpoints == nil {
@@ -861,6 +876,57 @@ func (c *modelCache) endpointsFor(ctx context.Context, p *Provider, modelID stri
 	c.mu.Unlock()
 
 	return endpoints, nil
+}
+
+// aliasTargetFor resolves the concrete model behind an OpenRouter "latest"
+// alias. The model picker normally warms the catalogue, but a default model
+// can be selected without opening it, so load the catalogue on demand.
+func (c *modelCache) aliasTargetFor(ctx context.Context, p *Provider, modelID string) string {
+	target := c.aliasTargetFromCatalogue(p, modelID)
+	if target == "" && c.lookup(p, modelID) == nil {
+		lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		c.ensure(lookupCtx, p)
+		cancel()
+		target = c.aliasTargetFromCatalogue(p, modelID)
+	}
+	return target
+}
+
+func (c *modelCache) aliasTargetFromCatalogue(p *Provider, modelID string) string {
+	model := c.lookup(p, modelID)
+	if model == nil {
+		return ""
+	}
+	target := strings.TrimSpace(model.AliasTarget)
+	if target == "" {
+		// Some dated models expose a canonical slug instead of alias_target.
+		canonical := strings.TrimSpace(model.CanonicalSlug)
+		if canonical != "" && canonical != modelID {
+			target = canonical
+		}
+	}
+	if target == "" || target == modelID || !validModelID(target) {
+		return ""
+	}
+	return applyModelVariant(target, modelID)
+}
+
+// applyModelVariant carries a :free/:tee (or similar) suffix from the alias to
+// its target. The concrete variant has its own endpoint list.
+func applyModelVariant(target, requested string) string {
+	variant := modelVariant(requested)
+	if variant == "" || modelVariant(target) != "" {
+		return target
+	}
+	return target + variant
+}
+
+func modelVariant(id string) string {
+	slash := strings.LastIndexByte(id, '/')
+	if colon := strings.LastIndexByte(id, ':'); colon > slash {
+		return id[colon:]
+	}
+	return ""
 }
 
 // providerPolicies returns OpenRouter's provider catalogue keyed by provider
@@ -1108,9 +1174,6 @@ func (c *modelCache) fetchEndpoints(ctx context.Context, p *Provider, modelID st
 	}
 	attachEndpointPolicies(endpoints, policies)
 
-	if len(endpoints) == 0 {
-		return nil, errors.New("no endpoints returned")
-	}
 	return endpoints, nil
 }
 
