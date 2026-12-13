@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	golang.org/x/time v0.16.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
